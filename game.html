@@ -1,0 +1,486 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#15202c"><title>Não Exploda!</title><style>html,body{margin:0;width:100%;height:100%;background:#15202c;overflow:hidden}</style></head><body><script>/* Não Exploda! — deterministic game rules, independent of GDevelop and the UI. */
+(function (root) {
+  'use strict';
+  const COLORS = [
+    { id: 'blue', name: 'AZUL', hex: '#52baff', mark: 'A' },
+    { id: 'red', name: 'VERMELHO', hex: '#ff656f', mark: 'V' },
+    { id: 'green', name: 'VERDE', hex: '#72e39e', mark: 'G' },
+    { id: 'yellow', name: 'AMARELO', hex: '#ffd35f', mark: 'M' },
+    { id: 'purple', name: 'ROXO', hex: '#c69aff', mark: 'R' }
+  ];
+  const BALANCE = Object.freeze({ startTime: 20, maxTime: 30, resolveTime: .38, inputGap: .11, explosionTime: 1.15 });
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  function rng(seed) { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; }; }
+  function shuffle(a, random) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+  function difficulty(done) {
+    const progress = clamp(done / 100, 0, 1);
+    return { tier: done < 4 ? 0 : done < 10 ? 1 : done < 22 ? 2 : done < 40 ? 3 : 4,
+      progress, drain: 1 + .22 * progress, baseBonus: 3.8 - 1.6 * progress, penalty: 4 + progress };
+  }
+  const color = id => COLORS.find(c => c.id === id);
+  const actionText = c => `${c.kind === 'wire' ? 'CORTE O FIO' : 'PRESSIONE O BOTÃO'} ${color(c.color).name}`;
+  function validateChallenge(c) {
+    if (!c || !Array.isArray(c.components) || !Array.isArray(c.steps) || !c.steps.length) return false;
+    const ids = new Set(c.components.map(x => x.id));
+    if (ids.size !== c.components.length || c.steps.length > 4) return false;
+    if (c.components.some(x => !color(x.color) || !['wire','button'].includes(x.kind))) return false;
+    if (c.steps.some(id => !ids.has(id))) return false;
+    // Every physical wire may be cut only once; no same component occurs twice.
+    if (new Set(c.steps).size !== c.steps.length) return false;
+    if (c.forbidden && c.steps.includes(c.forbidden)) return false;
+    if (c.rule === 'exclude') {
+      const expected = c.components.filter(x => x.kind === 'wire' && x.id !== c.forbidden).map(x => x.id);
+      if (expected.length !== c.steps.length || expected.some(id => !c.steps.includes(id))) return false;
+    }
+    if (c.rule === 'match' && c.components.find(x => x.id === c.steps[0]).color !== c.indicatorColor) return false;
+    if (c.rule === 'condition' && c.steps[0] !== (c.ledOn ? c.ifOn : c.ifOff)) return false;
+    return true;
+  }
+  function generateChallenge(done, random = Math.random, previous = '') {
+    const d = difficulty(done), palette = COLORS.slice(0, d.tier === 0 ? 3 : d.tier < 3 ? 4 : 5);
+    const wires = shuffle(palette, random).map(c => ({ id: 'w-' + c.id, color: c.id, kind: 'wire' }));
+    const buttons = d.tier ? shuffle(palette, random).slice(0, d.tier < 3 ? 2 : 3).map(c => ({ id: 'b-' + c.id, color: c.id, kind: 'button' })) : [];
+    let components = [...wires, ...buttons];
+    const allowed = d.tier === 0 ? ['single'] : d.tier === 1 ? ['single','sequence'] : d.tier === 2 ? ['sequence','match','exclude'] : ['sequence','match','exclude','condition'];
+    const rule = allowed[Math.floor(random() * allowed.length)];
+    let picked = shuffle(components, random), steps, lines, forbidden, indicatorColor, ledOn, ifOn, ifOff;
+    if (picked[0].id === previous && picked.length > 1) [picked[0],picked[1]] = [picked[1],picked[0]];
+    if (rule === 'single' || rule === 'sequence') {
+      const count = rule === 'single' ? 1 : d.tier < 3 ? 2 : 2 + Math.floor(random() * (d.tier === 3 ? 2 : 3));
+      picked = picked.slice(0, count); steps = picked.map(c => c.id); lines = picked.map(actionText);
+    } else if (rule === 'match') {
+      const target = buttons[Math.floor(random() * buttons.length)];
+      indicatorColor = target.color; steps = [target.id]; lines = ['PRESSIONE O BOTÃO', 'DA COR DA LUZ CENTRAL'];
+    } else if (rule === 'exclude') {
+      // At most four legal cuts. Negative instruction is explicit about completing the set.
+      forbidden = wires[Math.floor(random() * wires.length)].id;
+      steps = wires.filter(c => c.id !== forbidden).map(c => c.id);
+      lines = ['CORTE TODOS OS FIOS', 'EXCETO ' + color(wires.find(c => c.id === forbidden).color).name];
+    } else {
+      const [a,b] = shuffle(wires, random); ledOn = random() < .5;
+      ifOn = a.id; ifOff = b.id; steps = [ledOn ? ifOn : ifOff];
+      lines = ['LUZ ACESA? CORTE ' + color(a.color).name, 'APAGADA? CORTE ' + color(b.color).name];
+    }
+    const c = { rule, components, steps, lines, forbidden, indicatorColor, ledOn, ifOn, ifOff, tier: d.tier };
+    if (!validateChallenge(c)) throw new Error('Invalid procedural challenge');
+    return c;
+  }
+  class Persistence {
+    constructor(storage) {
+      this.storage = storage; this.key = 'nao-exploda.v1'; this.available = !!storage;
+      this.data = { version: 1, language: 'pt-BR', record: 0, sound: true, music: false, vibration: true, reducedMotion: false, tutorialSeen: false };
+      try { const d = JSON.parse(storage && storage.getItem(this.key) || '{}');
+        if (d.language === 'en' || d.language === 'pt-BR') this.data.language = d.language;
+        if (Number.isSafeInteger(d.record) && d.record >= 0) this.data.record = d.record;
+        for (const k of ['sound','music','vibration','reducedMotion','tutorialSeen']) if (typeof d[k] === 'boolean') this.data[k] = d[k];
+      } catch (_) { /* recover defaults from corrupt or unavailable storage */ }
+      this.save();
+    }
+    save() { try { if (!this.storage) throw new Error('No storage'); this.storage.setItem(this.key, JSON.stringify(this.data)); this.available = true; } catch (_) { this.available = false; } }
+    set(k, value) { if (k in this.data && typeof this.data[k] === 'boolean') { this.data[k] = !!value; this.save(); } }
+    setLanguage(language) { if (language === 'pt-BR' || language === 'en') { this.data.language = language; this.save(); } }
+    record(score) { if (score > this.data.record) { this.data.record = score; this.save(); return true; } return false; }
+  }
+  class ScoreService {
+    constructor(persistence, resultSink = () => {}) { this.persistence = persistence; this.resultSink = resultSink; }
+    award(challenge, elapsed, combo) { return Math.round((80 + 35 * challenge.steps.length + 35 * challenge.tier + Math.max(0, 70 - elapsed * 14)) * combo); }
+    finish(result) { this.persistence.record(result.score); try { this.resultSink(Object.freeze({ ...result, rulesVersion: '1.0.0-rc1' })); } catch (_) { /* future leaderboard cannot block restart */ } }
+  }
+  class Game {
+    constructor({ random = Math.random, persistence = new Persistence(null), onEvent = () => {}, resultSink } = {}) {
+      this.random = random; this.persistence = persistence; this.scoring = new ScoreService(persistence, resultSink); this.onEvent = onEvent;
+      this.state = 'menu'; this.time = BALANCE.startTime; this.score = 0; this.done = 0; this.streak = 0; this.combo = 1; this.elapsed = 0; this.cut = new Set(); this.fxTime = 0;
+    }
+    emit(type, payload = {}) { this.onEvent({ type, ...payload }); }
+    start() {
+      this.time = BALANCE.startTime; this.score = 0; this.done = 0; this.streak = 0; this.combo = 1; this.elapsed = 0; this.errors = 0;
+      this.initialRecord = this.persistence.data.record; this.newRecord = false; this.maxCombo = 1; this.lastInput = -100; this.state = 'playing'; this.next(); this.emit('start');
+    }
+    next() { const previous = this.challenge && this.challenge.steps[0]; this.challenge = generateChallenge(this.done, this.random, previous); this.cut = new Set(); this.step = 0; this.challengeElapsed = 0; this.emit('challenge'); }
+    pause() { if (['playing','resolving'].includes(this.state)) { this.resumeState = this.state; this.state = 'paused'; this.emit('pause'); } }
+    resume() { if (this.state === 'paused') { this.state = this.resumeState; this.lastInput = this.elapsed; this.emit('resume'); } }
+    menu() { this.state = 'menu'; this.emit('menu'); }
+    tick(dt) {
+      if (!Number.isFinite(dt) || dt <= 0) return;
+      if (this.state === 'exploding') { this.fxTime += dt; if (this.fxTime >= BALANCE.explosionTime) { this.state = 'over'; this.emit('over'); } return; }
+      if (!['playing','resolving'].includes(this.state)) return;
+      this.elapsed += dt; this.challengeElapsed += dt;
+      this.time = Math.max(0, this.time - dt * difficulty(this.done).drain);
+      if (this.time <= 0) { this.explode(); return; }
+      if (this.state === 'resolving') { this.resolveLeft -= dt; if (this.resolveLeft <= 0) { this.state = 'playing'; this.next(); } }
+    }
+    input(id) {
+      if (this.state !== 'playing' || this.elapsed - this.lastInput < BALANCE.inputGap) return false;
+      if (!this.challenge.components.some(c => c.id === id) || this.cut.has(id)) return false;
+      this.lastInput = this.elapsed;
+      const correct = this.challenge.rule === 'exclude' ? this.challenge.steps.includes(id) : this.challenge.steps[this.step] === id;
+      if (!correct) {
+        const penalty = difficulty(this.done).penalty; this.errors++; this.time = Math.max(0, this.time - penalty); this.streak = 0; this.combo = 1;
+        this.emit('error', { id, penalty }); if (this.time <= 0) this.explode(); return false;
+      }
+      this.cut.add(id); this.step++; this.emit('action', { id });
+      if (this.step === this.challenge.steps.length) {
+        this.streak++; this.combo = Math.min(5, 1 + Math.floor(this.streak / 5)); this.maxCombo = Math.max(this.combo, this.maxCombo);
+        const points = this.scoring.award(this.challenge, this.challengeElapsed, this.combo);
+        const bonus = difficulty(this.done).baseBonus + .65 * (this.challenge.steps.length - 1);
+        const granted = Math.min(bonus, BALANCE.maxTime - this.time);
+        this.score += points; this.done++; this.time = Math.min(BALANCE.maxTime, this.time + bonus);
+        this.newRecord = this.score > this.initialRecord; this.persistence.record(this.score);
+        this.state = 'resolving'; this.resolveLeft = BALANCE.resolveTime; this.emit('success', { points, bonus: granted, combo: this.combo });
+      }
+      return true;
+    }
+    explode() {
+      if (!['playing','resolving'].includes(this.state)) return;
+      this.time = 0; this.state = 'exploding'; this.fxTime = 0;
+      this.scoring.finish({ score: this.score, survived: this.elapsed, challenges: this.done, errors: this.errors, maxCombo: this.maxCombo }); this.emit('explode');
+    }
+  }
+  const api = { COLORS, BALANCE, clamp, rng, color, difficulty, generateChallenge, validateChallenge, Persistence, ScoreService, Game };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.NaoExplodaCore = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+
+/* Presentation only: challenge identifiers and rules remain in core.js. */
+(function(root) {
+  'use strict';
+  const english = {
+    'TEMPO RESTANTE':'TIME LEFT', 'NE–01  /  UNIDADE DE DESARME':'NE–01  /  DEFUSAL UNIT',
+    'SEU RECORDE':'YOUR HIGH SCORE', 'ARCADE • SOBREVIVÊNCIA':'ARCADE • SURVIVAL',
+    'Mãos rápidas. Cabeça fria.':'Quick hands. Cool head.',
+    'Bomba com fios coloridos e cronômetro':'Bomb with colored wires and timer',
+    'SÓ MAIS UMA.':'ONE MORE TRY.', 'JOGAR':'PLAY', 'COMO JOGAR':'HOW TO PLAY',
+    'SEM FASES. ATÉ O ÚLTIMO SEGUNDO.':'NO LEVELS. EVERY SECOND COUNTS.',
+    'PONTOS':'SCORE', 'RECORDE':'HIGH SCORE', 'DESARMES':'DEFUSALS',
+    'Bomba e cronômetro regressivo':'Bomb and countdown timer',
+    'SIGA A INSTRUÇÃO':'FOLLOW THE INSTRUCTION', 'NA ORDEM CERTA':'IN THE RIGHT ORDER',
+    'ATENÇÃO À EXCEÇÃO':'WATCH THE EXCEPTION', 'OBSERVE A LUZ CENTRAL':'WATCH THE CENTER LIGHT',
+    'TOQUE NOS FIOS PARA CORTAR • NOS BOTÕES PARA PRESSIONAR':'TAP WIRES TO CUT • TAP BUTTONS TO PRESS',
+    'Efeitos sonoros':'Sound effects', 'Cortes, acertos, alertas e explosão.':'Cuts, correct actions, alerts and explosions.',
+    'Som ambiente':'Ambient sound', 'Um fundo sonoro discreto durante a partida.':'Subtle background audio while you play.',
+    'Vibração':'Vibration', 'Feedback ao errar e na explosão.':'Feedback on mistakes and explosions.',
+    'Salva a preferência; indisponível neste dispositivo.':'Preference saved; unavailable on this device.',
+    'Reduzir efeitos':'Reduce effects', 'Sem tremor, flash ou partículas.':'No shaking, flashes or particles.',
+    'AJUSTE DO OPERADOR / 01':'OPERATOR SETTINGS / 01', 'Do seu jeito.':'Your way.',
+    'Concentre-se no que importa.':'Focus on what matters.',
+    'As letras nos componentes ajudam a identificar as cores: A = azul, V = vermelho, G = verde, M = amarelo e R = roxo.':'The letters on components identify their colors: A = blue, V = red, G = green, M = yellow and R = purple.',
+    'Seu recorde e suas preferências ficam salvos neste dispositivo.':'Your high score and preferences are saved on this device.',
+    'VOLTAR':'BACK', 'Idioma':'Language', 'FIM DE PARTIDA':'GAME OVER',
+    'Boa tentativa. Bora superar?':'Nice try. Can you beat that?', 'Respira. A próxima é sua.':'Take a breath. Try again.',
+    '★ NOVO RECORDE!':'★ NEW HIGH SCORE!', 'SUA PONTUAÇÃO':'YOUR SCORE', 'SOBREVIVÊNCIA':'SURVIVAL',
+    'MAIOR COMBO':'BEST COMBO', 'ERROS':'MISTAKES', 'JOGAR NOVAMENTE':'PLAY AGAIN',
+    'Não foi possível salvar neste dispositivo. O recorde desta sessão pode ser perdido.':'Unable to save on this device. This session’s high score may be lost.',
+    'Para jogar melhor, use o celular na vertical.':'For the best experience, hold your phone upright.',
+    'Configurações':'Settings', 'Pausar partida':'Pause game', 'Voltar ao menu':'Back to menu',
+    'Como jogar':'How to play', 'SEU PRIMEIRO DESARME':'YOUR FIRST DEFUSAL', 'Leia. Toque. Respire.':'Read. Tap. Breathe.',
+    'Leia o cartão.':'Read the card.', 'CORTE':'CUT', 'significa tocar no fio;':'means tap a wire;',
+    'PRESSIONE':'PRESS', 'significa tocar no botão.':'means tap a button.',
+    'Complete a instrução para ganhar pontos e tempo. Sequências devem seguir a ordem mostrada.':'Complete the instruction to earn points and time. Follow sequences in the order shown.',
+    'Um erro tira 4–5 segundos e quebra o combo. Quando o tempo zera… BOOM!':'A mistake costs 4–5 seconds and breaks your combo. When time runs out… BOOM!',
+    'O ritmo aumenta aos poucos. As letras nos fios também identificam suas cores.':'The pace gradually picks up. Letters on the wires also identify their colors.',
+    'ENTENDI. VAMOS!':'GOT IT. LET’S GO!', 'ENTENDI':'GOT IT', 'TEMPO CRÍTICO':'TIME RUNNING OUT',
+    'TEMPO':'TIME', 'CUIDADO!':'WATCH OUT!', 'Partida pausada':'Game paused',
+    'CRONÔMETRO CONGELADO':'TIMER FROZEN', 'Uma pausa.':'Take a break.',
+    'Sua partida continua daqui quando você estiver pronto.':'Your game will resume here when you’re ready.',
+    'CONTINUAR':'RESUME', 'ENCERRAR E IR AO MENU':'END GAME & RETURN TO MENU',
+    'LUZ ACESA':'LIGHT ON', 'LUZ APAGADA':'LIGHT OFF'
+  };
+  const colors = { 'pt-BR':{blue:'AZUL',red:'VERMELHO',green:'VERDE',yellow:'AMARELO',purple:'ROXO'},
+    en:{blue:'BLUE',red:'RED',green:'GREEN',yellow:'YELLOW',purple:'PURPLE'} };
+  const phrases = {
+    'pt-BR':{wire:'CORTE O FIO',button:'PRESSIONE O BOTÃO',match:'DA COR DA LUZ CENTRAL',all:'CORTE TODOS OS FIOS',except:'EXCETO',on:'LUZ ACESA? CORTE',off:'APAGADA? CORTE',wireLabel:'Cortar fio',buttonLabel:'Pressionar botão'},
+    en:{wire:'CUT THE',button:'PRESS THE',match:'MATCHING THE CENTER LIGHT',all:'CUT ALL WIRES',except:'EXCEPT',on:'LIGHT ON? CUT',off:'LIGHT OFF? CUT',wireLabel:'Cut wire',buttonLabel:'Press button'}
+  };
+  class Locale {
+    constructor(language) { this.language=language==='en'?'en':'pt-BR'; }
+    t(text) { return this.language==='en'?(english[text]||text):text; }
+    color(id) { return colors[this.language][id]; }
+    number(n, decimals) { return Number(n).toLocaleString(this.language,{minimumFractionDigits:decimals,maximumFractionDigits:decimals}); }
+    action(c) { const p=phrases[this.language];return this.language==='en'?`${p[c.kind]} ${this.color(c.color)} ${c.kind==='wire'?'WIRE':'BUTTON'}`:`${p[c.kind]} ${this.color(c.color)}`; }
+    label(c) { return `${phrases[this.language][c.kind+'Label']} ${this.color(c.color).toLowerCase()}`; }
+    lines(ch) {
+      const p=phrases[this.language], component=id=>ch.components.find(c=>c.id===id), color=id=>this.color(component(id).color);
+      if(ch.rule==='single'||ch.rule==='sequence')return ch.steps.map(id=>this.action(component(id)));
+      if(ch.rule==='match')return [this.language==='en'?'PRESS THE BUTTON':p.button,p.match];
+      if(ch.rule==='exclude')return [p.all,`${p.except} ${color(ch.forbidden)}`];
+      return [`${p.on} ${color(ch.ifOn)}`,`${p.off} ${color(ch.ifOff)}`];
+    }
+    // Translate exact text nodes, preserving markup, spacing and event handlers.
+    localize(element) {
+      element.lang=this.language;
+      const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
+      while(walker.nextNode()) {
+        const node=walker.currentNode, source=node.nodeValue, key=source.trim();
+        if(key)node.nodeValue=source.replace(key,this.t(key));
+      }
+      element.querySelectorAll('[aria-label]').forEach(el=>el.setAttribute('aria-label',this.t(el.getAttribute('aria-label'))));
+    }
+  }
+  root.NaoExplodaI18n=Locale;
+  if(typeof module!=='undefined'&&module.exports)module.exports=Locale;
+})(globalThis);
+
+
+(function(root) {
+  'use strict';
+  class AudioEngine {
+    constructor(settings) { this.settings = settings; this.ctx = null; this.musicNodes = []; this.enabled = true; }
+    unlock() {
+      try { if (!this.ctx) this.ctx = new (root.AudioContext || root.webkitAudioContext)();
+        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      } catch (_) {} // Audio never blocks a match on unsupported devices.
+    }
+    tone(freq, duration, type = 'sine', volume = .08, delay = 0, end = freq) {
+      if (!this.ctx || !this.enabled || !this.settings.sound) return;
+      const t = this.ctx.currentTime + delay, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq,t); o.frequency.exponentialRampToValueAtTime(Math.max(20,end),t+duration);
+      g.gain.setValueAtTime(.0001,t); g.gain.exponentialRampToValueAtTime(volume,t+.008); g.gain.exponentialRampToValueAtTime(.0001,t+duration);
+      o.connect(g).connect(this.ctx.destination); o.start(t); o.stop(t+duration+.02); o.onended = () => {o.disconnect();g.disconnect();};
+    }
+    noise(duration = .1, volume = .1) {
+      if (!this.ctx || !this.enabled || !this.settings.sound) return;
+      const n = Math.floor(this.ctx.sampleRate*duration), buffer = this.ctx.createBuffer(1,n,this.ctx.sampleRate), data = buffer.getChannelData(0);
+      for (let i=0;i<n;i++) data[i] = (Math.random()*2-1)*Math.pow(1-i/n,3);
+      const source = this.ctx.createBufferSource(), gain = this.ctx.createGain(), filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass'; filter.frequency.value = duration > .2 ? 800 : 3500;
+      gain.gain.value = volume; source.buffer = buffer; source.connect(filter).connect(gain).connect(this.ctx.destination); source.start(); source.onended = () => {source.disconnect();gain.disconnect();filter.disconnect();};
+    }
+    play(name) {
+      if (name === 'wire') { this.noise(.07,.18); this.tone(1000,.05,'triangle',.06,0,350); }
+      if (name === 'button') this.tone(420,.07,'sine',.1,0,260);
+      if (name === 'success') { this.tone(660,.12,'sine',.07); this.tone(990,.17,'sine',.07,.09); }
+      if (name === 'combo') [660,880,1320].forEach((n,i) => this.tone(n,.15,'triangle',.06,i*.09));
+      if (name === 'error') this.tone(140,.24,'sawtooth',.045,0,65);
+      if (name === 'tick') this.tone(850,.025,'sine',.024);
+      if (name === 'danger') this.tone(1300,.06,'sine',.045);
+      if (name === 'explode') { this.noise(.95,.7); this.tone(100,.7,'sine',.3,0,24); }
+      if (name === 'record') [523,659,784,1047].forEach((n,i) => this.tone(n,.26,'triangle',.06,i*.12));
+    }
+    music(active) {
+      if (!active || !this.enabled || !this.settings.music || !this.ctx) { this.stopMusic(); return; }
+      if (this.musicNodes.length) return;
+      [110,164.81,220].forEach((f,i) => { const o=this.ctx.createOscillator(), g=this.ctx.createGain();o.type='sine';o.frequency.value=f;g.gain.value=.009/(i+1);o.connect(g).connect(this.ctx.destination);o.start();this.musicNodes.push([o,g]); });
+    }
+    stopMusic() { this.musicNodes.forEach(([o,g]) => {o.stop();o.disconnect();g.disconnect();});this.musicNodes=[]; }
+    suspend() { this.enabled=false;this.stopMusic();if(this.ctx)this.ctx.suspend().catch(()=>{}); }
+    resume() { this.enabled=true;this.unlock(); }
+    destroy() { this.stopMusic(); if(this.ctx)this.ctx.close().catch(()=>{}); }
+  }
+  root.NaoExplodaAudio = AudioEngine;
+})(globalThis);
+
+
+(function(root) {
+  'use strict';
+  const C = root.NaoExplodaCore;
+  function componentRects(challenge) {
+    const wires=challenge.components.filter(x=>x.kind==='wire'), buttons=challenge.components.filter(x=>x.kind==='button');
+    return [...wires.map((c,i)=>({...c,x:40+i*280/wires.length,y:193,w:280/wires.length,h:105})),
+      ...buttons.map((c,i)=>({...c,x:66+i*228/buttons.length,y:309,w:228/buttons.length-8,h:58}))];
+  }
+  class BombRenderer {
+    constructor(canvas) { this.canvas=canvas;this.ctx=canvas.getContext('2d');this.particles=[];this.lastSize=0; }
+    burst() { this.particles=Array.from({length:65},(_,i)=>({angle:Math.random()*Math.PI*2,speed:65+Math.random()*220,size:3+Math.random()*11,color:['#fbd881','#f17b4c','#f1eee2','#728b93'][i%4]})); }
+    draw(game,t,settings={},menu=false) {
+      const locale=new root.NaoExplodaI18n(settings.language);
+      const canvas=this.canvas,ctx=this.ctx,dpr=Math.min(root.devicePixelRatio||1,2);
+      const target=Math.max(360,Math.round(canvas.clientWidth*dpr));
+      if(canvas.width!==target){canvas.width=target;canvas.height=Math.round(target*(menu?345:390)/360);}
+      const scale=canvas.width/360;ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,360,390);ctx.save();
+      if(menu)ctx.translate(0,-31);
+      const low=game.time<6&&['playing','resolving'].includes(game.state), exploding=game.state==='exploding';
+      if(exploding&&!settings.reducedMotion){ctx.translate(Math.sin(t*90)*8*(1-game.fxTime/1.15),Math.cos(t*111)*7*(1-game.fxTime/1.15));}
+      if(menu&&!settings.reducedMotion)ctx.translate(0,Math.sin(t*1.8)*3);
+      const rr=(x,y,w,h,r,fill,stroke,lw=1)=>{ctx.beginPath();ctx.roundRect(x,y,w,h,r);if(fill){ctx.fillStyle=fill;ctx.fill();}if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=lw;ctx.stroke();}};
+      const line=(points,color,width)=>{ctx.beginPath();ctx.moveTo(...points[0]);for(const p of points.slice(1))ctx.lineTo(...p);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineCap='round';ctx.stroke();};
+      const text=(s,x,y,size,color='#d9e4dd',align='center',font='Arial')=>{ctx.fillStyle=color;ctx.font=`bold ${size}px ${font}`;ctx.textAlign=align;ctx.textBaseline='middle';ctx.fillText(s,x,y);};
+      const circ=(x,y,r,fill,stroke)=>{ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.stroke();}};
+      if(!exploding||game.fxTime<.22){
+        // Carry handle, dimensional orange shell and rubber feet.
+        rr(128,12,104,40,13,'#0c1520','#4b606a',4);rr(142,20,76,30,7,'#15222d');
+        ctx.save();ctx.globalAlpha=.3;ctx.fillStyle='#000';ctx.beginPath();ctx.ellipse(180,373,146,13,0,0,Math.PI*2);ctx.fill();ctx.restore();
+        rr(42,78,33,294,10,'#101b25','#3a4b58',2);rr(284,78,33,294,10,'#101b25','#3a4b58',2);
+        rr(28,42,304,317,29,'#a86536','#101923',5);
+        const body=ctx.createLinearGradient(28,45,325,345);body.addColorStop(0,'#f9be6b');body.addColorStop(.45,'#e9a351');body.addColorStop(1,'#b97238');
+        rr(27,34,306,314,27,body,'#121d25',5);rr(36,43,288,293,20,null,'#ffda8b',2);
+        for(const [x,y] of [[44,58],[316,58],[44,325],[316,325]]){circ(x,y,6,'#68767a','#273540');line([[x-2,y+2],[x+2,y-2]],'#d5d9c9',1.5);}
+        // Black recessed control panel, header and hazard rail.
+        rr(52,58,256,116,13,'#27343d','#7b512e',3);rr(59,65,242,101,9,'#0f1c25','#455655',2);
+        text(locale.t('TEMPO RESTANTE'),180,80,8,'#8ba7a3');
+        rr(82,94,196,56,6,'#11251f','#304837',1);
+        text('88:88',180,123,39,'#1e3d2c','center','monospace');
+        const value=menu?'20:00':`${Math.floor(game.time).toString().padStart(2,'0')}:${Math.floor(game.time%1*100).toString().padStart(2,'0')}`;
+        ctx.save();ctx.shadowBlur=settings.reducedMotion?0:low?14:7;ctx.shadowColor=low?'#ff6d69':'#c6ed83';text(value,180,123,39,low?'#ff8980':'#d0f697','center','monospace');ctx.restore();
+        const pct=menu?2/3:game.time/30;
+        rr(88,153,184,3,1,'#233933');rr(88,153,184*pct,3,1,low?'#ff7771':'#a4d275');
+        for(let i=0;i<13;i++){ctx.fillStyle='#58412b';ctx.beginPath();ctx.moveTo(61+i*18,180);ctx.lineTo(69+i*18,180);ctx.lineTo(76+i*18,186);ctx.lineTo(68+i*18,186);ctx.fill();}
+        rr(49,198,262,102,9,'#243a40','#8b5c31',3);
+        for(let i=0;i<5;i++){line([[56,219+i*14],[304,219+i*14]],'#31494b',1);}
+        const ch=(!menu&&game.challenge)||{components:C.COLORS.slice(0,4).map(c=>({id:'w-'+c.id,color:c.id,kind:'wire'}))},rects=componentRects(ch);
+        const showButton=ch.components.some(c=>c.kind==='button');
+        for(const r of rects){
+          const col=C.color(r.color),x=r.x+r.w/2,cut=!menu&&game.cut&&game.cut.has(r.id);
+          if(r.kind==='wire'){
+            rr(x-12,201,24,11,3,'#121c24','#5a6b6a',1);rr(x-12,285,24,11,3,'#121c24','#5a6b6a',1);
+            const path=(from,to,bend)=>{ctx.beginPath();ctx.moveTo(x,from);ctx.bezierCurveTo(x-14,from+14,x+13,to-12,x+bend,to);};
+            const stroke=(from,to,bend)=>{path(from,to,bend);ctx.strokeStyle='#0a1720';ctx.lineWidth=13;ctx.lineCap='round';ctx.stroke();path(from,to,bend);ctx.strokeStyle=col.hex;ctx.lineWidth=8;ctx.stroke();};
+            if(cut){stroke(211,239,-8);stroke(285,260,8);line([[x-8,239],[x-10,243]],'#ffc483',3);line([[x+8,260],[x+11,256]],'#ffc483',3);text('✓',x,250,12,'#c6ed83');}
+            else {stroke(211,286,0);ctx.save();ctx.globalAlpha=.5;path(213,283,-2);ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();ctx.restore();}
+            rr(x-10,265,20,15,4,cut?'#23393f':'#162832');text(col.mark,x,273,9,cut?'#6c868b':col.hex);
+          }else{
+            const bx=x,by=333;circ(bx,by+4,22,'#0b1721');circ(bx,by,23,'#3f535a','#26373d');circ(bx,by+(cut?3:-2),17,cut?'#2c5555':col.hex,'#172832');
+            if(!cut){ctx.save();ctx.globalAlpha=.4;line([[bx-8,by-10],[bx+5,by-10]],'#fff',3);ctx.restore();}text(cut?'✓':col.mark,bx,by+(cut?4:-1),12,cut?'#c6ed83':'#172b35');
+          }
+        }
+        if(!showButton){for(let i=0;i<9;i++)rr(80+i*17,321,9,4,2,'#674c31');text(locale.t('NE–01  /  UNIDADE DE DESARME'),180,341,7,'#644b32');}
+        // Reference lamp exists in every challenge; conditional tasks label its state explicitly.
+        const indicator=ch.indicatorColor?C.color(ch.indicatorColor).hex:ch.rule==='condition'?(ch.ledOn?'#ffe89e':'#30403e'):low?'#ff635f':'#b8e891';
+        circ(180,191,8,'#14232e','#dfb369');
+        ctx.save();ctx.shadowColor=indicator;ctx.shadowBlur=(ch.rule==='condition'&&!ch.ledOn)||settings.reducedMotion?0:10;circ(180,191,4,indicator);ctx.restore();
+        if(ch.rule==='condition'||ch.rule==='match'){rr(139,169,82,12,3,'#17252b');text(ch.rule==='condition'?locale.t(ch.ledOn?'LUZ ACESA':'LUZ APAGADA'):locale.color(ch.indicatorColor),180,175,7,'#dae8d7');}
+        const ledColor=low&&Math.sin(t*12)<0?'#733839':'#d6614d';circ(69,75,3,low?'#ff8070':ledColor);circ(291,75,3,'#89b177');
+        if(game.state==='resolving'){ctx.save();ctx.globalAlpha=.14;rr(27,34,306,314,27,'#bdff80');ctx.restore();}
+      }
+      if(exploding){
+        const e=game.fxTime;
+        if(!settings.reducedMotion){
+          ctx.save();ctx.globalAlpha=Math.max(0,1-e/1.1);ctx.strokeStyle='#ffd895';ctx.lineWidth=15*(1-e/1.2);ctx.beginPath();ctx.arc(180,190,20+e*250,0,Math.PI*2);ctx.stroke();ctx.restore();
+          for(const p of this.particles){const x=180+Math.cos(p.angle)*p.speed*e,y=195+Math.sin(p.angle)*p.speed*e+90*e*e;ctx.save();ctx.globalAlpha=Math.max(0,1-e/1.15);circ(x,y,Math.max(.5,p.size*(1-e*.6)),p.color);ctx.restore();}
+        }else{circ(180,190,70,'#d9a056');text('!',180,190,62,'#182731');}
+      }
+      ctx.restore();
+    }
+  }
+  root.NaoExplodaBomb={BombRenderer,componentRects};
+})(globalThis);
+
+globalThis.NaoExplodaCSS = ":host{all:initial;display:block;color:#f4eddf;font-family:'Trebuchet MS',Arial,sans-serif;font-size:16px;font-weight:400;color-scheme:dark}\n*{box-sizing:border-box}button{font:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}button:focus-visible{outline:3px solid #c4f579;outline-offset:4px}button:disabled{cursor:default}button,a{-webkit-user-select:none;user-select:none}button{color:inherit}svg{display:block}button svg{width:21px;height:21px}\n.shell{width:100%;height:100%;overflow:auto;overscroll-behavior:none;background:radial-gradient(ellipse at 50% 38%,#273747 0%,#15202c 49%,#0d151f 100%);position:relative;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}\n.shell:before{content:'';position:absolute;inset:0;pointer-events:none;opacity:.12;background-image:radial-gradient(#c3d7de .7px,transparent .7px);background-size:18px 18px}\n.screen{position:relative;max-width:440px;margin:auto;min-height:100%;padding:22px 22px 18px;display:flex;flex-direction:column;gap:16px}.screen[hidden], [hidden]{display:none!important}.eyebrow{font-size:10px;letter-spacing:2.8px;font-weight:bold;color:#9caeb7;text-transform:uppercase}.topbar{display:flex;align-items:center;justify-content:space-between;min-height:44px}.brand{display:flex;align-items:center;gap:9px;font-size:12px;font-weight:bold;letter-spacing:1.6px}.brand svg{width:20px;color:#d0f589}.iconbtn{border:1px solid #40505b;background:#23323e;border-radius:13px;width:44px;height:44px;display:grid;place-items:center;box-shadow:0 3px #0a111a}.iconbtn:hover{background:#324657}.logo{font-size:clamp(52px,15vw,70px);line-height:.94;letter-spacing:-3px;font-weight:1000;margin:16px 0 10px;text-align:center;text-shadow:0 5px #0c151c;transform:rotate(-3deg)}.logo span{display:block;color:#d0f589}.tagline{text-align:center;color:#adbac2;font-size:13px;line-height:1.6;margin:0}.menu-hero{position:relative;width:min(100%,330px);aspect-ratio:360/345;align-self:center;margin:-5px 0 -6px}.menu-hero canvas{width:100%;height:100%}.orbit-tag{position:absolute;right:-4px;top:60px;transform:rotate(9deg);background:#f5c96a;color:#28303a;border:3px solid #131e28;padding:9px 12px;font-weight:900;font-size:11px;border-radius:8px;box-shadow:0 4px #0a121c}.record-card{display:flex;justify-content:center;align-items:center;gap:14px;padding:15px;border:1px solid #3f4d56;border-radius:16px;background:#25333dbb;max-width:300px;width:100%;align-self:center}.record-card svg{width:27px;color:#ffd36e}.record-value{font-size:25px;font-weight:900;letter-spacing:1px}.record-card .eyebrow{font-size:9px;letter-spacing:2px;margin-bottom:4px}.primary{border:2px solid #18211f;background:#c6ed83;color:#182323;min-height:60px;border-radius:15px;font-size:17px;letter-spacing:2px;font-weight:900;box-shadow:0 6px #66883e,0 9px 22px #0004;display:flex;align-items:center;justify-content:center;gap:13px;transition:transform .1s,filter .1s}.primary:hover{filter:brightness(1.07)}.primary:active{transform:translateY(4px);box-shadow:0 2px #66883e}.primary svg{width:21px}.secondary{min-height:48px;border:1px solid #42525e;background:#25333f;border-radius:12px;letter-spacing:.8px;font-size:12px;font-weight:bold;padding:10px 15px}.secondary:hover{background:#344653}.quiet{min-height:44px;background:none;border:0;color:#aabbc6;font-size:11px;letter-spacing:1px}.menu-bottom{margin-top:auto;display:flex;flex-direction:column;gap:12px}.footer{display:flex;align-items:center;justify-content:center;gap:7px;font-size:9px;letter-spacing:1.8px;color:#7d919e;padding-top:7px}.footer i{width:5px;height:5px;border-radius:50%;background:#c6ed83}.hud{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}.stat{border-left:1px solid #43515a;padding-left:12px}.stat:first-child{border:0;padding-left:0}.stat label{display:block;font-size:9px;letter-spacing:1.8px;color:#99acb9;margin-bottom:6px}.stat strong{font-size:23px;letter-spacing:1px}.stat:last-child strong{color:#c6ed83}.instruction{background:#efe9d9;color:#24313a;border-radius:15px;box-shadow:0 5px #989c90;position:relative;padding:13px 15px;min-height:106px;display:flex;flex-direction:column;justify-content:center;border:2px solid #101b22}.instruction-header{display:flex;justify-content:space-between;font-size:9px;letter-spacing:1.4px;font-weight:900;color:#646c68;margin-bottom:9px}.instruction-lines{font-size:clamp(13px,3.65vw,16px);font-weight:900;line-height:1.5;letter-spacing:.1px}.instruction-line{display:flex;align-items:center;gap:8px}.instruction-line .num{font-size:10px;border:1px solid #a1aaa0;border-radius:50%;width:18px;height:18px;flex-shrink:0;display:grid;place-items:center}.instruction-line.completed{color:#657466;text-decoration:line-through;opacity:.7}.instruction-line.active .num{background:#26392f;color:#d6f49e;border-color:#26392f}.instruction-line.active{color:#15251e}.sequence .instruction-lines{display:grid;grid-template-columns:1fr;gap:1px}.stage{position:relative;aspect-ratio:360/390;width:100%;max-width:370px;align-self:center;flex-shrink:0}.stage canvas{width:100%;height:100%;display:block;pointer-events:none}.component{position:absolute;border:0;border-radius:12px;background:transparent;touch-action:none;color:transparent;z-index:2}.component:hover:not(:disabled){background:#fff1;box-shadow:inset 0 0 0 2px #fff3}.component:focus-visible{outline:3px dashed #f4f4ef;outline-offset:-2px}.feedback{position:absolute;left:0;right:0;top:40%;pointer-events:none;text-align:center;font-size:19px;font-weight:900;color:#d0f589;text-shadow:0 3px 2px #15202c,0 0 10px #15202c;opacity:0;z-index:3}.feedback.show{animation:feedback .72s ease-out}.feedback.bad{color:#ff8885}@keyframes feedback{0%{opacity:0;transform:translateY(10px)}15%,60%{opacity:1}100%{opacity:0;transform:translateY(-20px)}}.statusbar{margin-top:auto;display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#a6b7c2;min-height:25px;letter-spacing:.4px}.statusbar b{color:#d0f589}.time-note{color:#d7c7aa}.game{gap:13px}.game .stage{margin-top:-5px;margin-bottom:-7px}.danger .time-note{color:#ff8682}.help-hint{text-align:center;font-size:10px;color:#aabcc7;line-height:1.5}.overlay{position:absolute;inset:0;z-index:5;background:#0e1827c9;backdrop-filter:blur(9px);display:flex;align-items:center;justify-content:center;padding:24px}.dialog{width:100%;max-width:360px;background:#253440;border:1px solid #586264;box-shadow:0 15px 50px #0008;border-radius:24px;padding:26px;display:flex;flex-direction:column;gap:17px}.dialog h2{margin:0;font-size:29px;letter-spacing:-1px}.dialog p{margin:0;color:#b8c7cd;line-height:1.6;font-size:13px}.dialog .primary{font-size:14px;min-height:54px}.steps{display:flex;flex-direction:column;gap:15px;margin:3px 0}.help-step{display:flex;gap:12px;align-items:flex-start;font-size:13px;line-height:1.5;color:#c8d4d8}.help-step b{background:#c6ed83;color:#24342b;min-width:25px;height:25px;display:grid;place-items:center;border-radius:8px}.settings-title{margin:12px 0 0;font-size:32px;letter-spacing:-1px}.settings-sub{color:#9fb3c0;font-size:13px;margin:0}.setting{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#263641;border:1px solid #40525e;border-radius:15px;padding:16px}.setting-title{font-size:14px;font-weight:bold}.setting small{display:block;color:#9fafba;font-size:11px;line-height:1.5;margin-top:5px}.switch{width:57px;height:44px;flex-shrink:0;background:none;border:0;padding:8px 0}.switch-track{display:block;background:#0e1b27;border:1px solid #64737b;border-radius:25px;height:28px;position:relative}.switch-track:after{content:'';position:absolute;top:3px;left:4px;border-radius:50%;background:#9caeb6;width:20px;height:20px;transition:transform .15s}.switch[aria-checked=true] .switch-track{background:#c6ed83;border-color:#c6ed83}.switch[aria-checked=true] .switch-track:after{background:#24332a;transform:translateX(26px)}.settings-note{color:#90a4b1;font-size:11px;line-height:1.7;padding:0 4px}.over{align-items:stretch;justify-content:center;text-align:center;gap:20px}.over .eyebrow{color:#f2bc67}.boom{font-size:85px;line-height:1;letter-spacing:-6px;font-weight:1000;color:#f6ca77;transform:rotate(-6deg);text-shadow:0 6px #b65b43,0 12px #101b28;margin:10px 0 8px}.result-label{font-size:10px;letter-spacing:2px;color:#adc1cc}.result-score{font-size:64px;font-weight:900;letter-spacing:-2px}.badge{padding:9px 14px;background:#c6ed83;color:#213327;border-radius:8px;font-size:10px;letter-spacing:1.3px;font-weight:bold;align-self:center;transform:rotate(-3deg)}.result-details{display:grid;grid-template-columns:1fr 1fr;gap:10px;background:#23343f;padding:18px;border:1px solid #435765;border-radius:16px}.result-details span{font-size:10px;color:#a6bac6}.result-details strong{display:block;font-size:22px;color:#f0e9d7;margin-top:7px}.over .record-card{background:none;border:none;padding:0}.storage-warning{font-size:11px;color:#ffd286;text-align:center}.spacer{flex:1}.section-number{font-size:10px;color:#79909e;letter-spacing:1px}.reduced *{animation:none!important;transition:none!important}.landscape-note{display:none}\n@media(min-width:600px){.screen{max-width:430px}.shell{background:radial-gradient(ellipse at center,#2b3d4e,#0c141f 70%)}.screen{border-left:1px solid #829cad12;border-right:1px solid #829cad12}}\n@media(max-height:760px){.screen{padding-top:12px;padding-bottom:12px;gap:12px}.menu-hero{max-width:270px;margin:-8px 0}.logo{font-size:58px;margin:5px 0}.game{gap:9px}.game .stage{max-width:330px}.instruction{min-height:93px;padding:10px 13px}.instruction-header{margin-bottom:6px}.stat strong{font-size:20px}.hud{margin:2px 0}.topbar{min-height:40px}.record-card{padding:10px}.menu-bottom{gap:9px}}\n@media(max-height:650px){.screen{padding:8px 16px;gap:8px}.game .stage{max-width:290px}.game .topbar{min-height:36px}.game .iconbtn{height:36px;width:44px}.game .hud{margin:0}.stat label{margin-bottom:3px}.instruction{min-height:86px;padding:9px 12px}.instruction-lines{font-size:12px;line-height:1.45}.sequence .instruction-lines{font-size:11px}.instruction-header{font-size:8px;margin-bottom:4px}.help-hint{font-size:9px}.menu-hero{max-width:220px}.logo{font-size:48px}.record-card{padding:8px}.primary{min-height:52px}.statusbar{font-size:9px}.footer{padding:0}.over{gap:13px}.boom{font-size:66px}.result-score{font-size:48px}}\n@media(orientation:landscape) and (max-height:520px){.screen{min-height:680px}.landscape-note{display:block;position:fixed;left:15px;bottom:12px;color:#99acb9;font-size:11px;max-width:90px;line-height:1.5}}\n.reduced .feedback.show{opacity:1}\n@media(max-height:650px){.game{gap:6px}.game .help-hint{display:none}.game .topbar{min-height:44px}.game .iconbtn{height:44px}}\n";
+(function(root) {
+  'use strict';
+  const C=root.NaoExplodaCore, {BombRenderer,componentRects}=root.NaoExplodaBomb;
+  const paths={bomb:'<circle cx="11" cy="14" r="7"/><path d="m15 7 3-3m-1-1 3 3M19 2l1 1M22 5h1"/>',pause:'<path d="M8 5v14M16 5v14"/>',play:'<path d="m9 5 10 7-10 7Z"/>',gear:'<path d="m9 3-1 3-3 1-2 4 2 2v4l4 3 3-1 3 1 4-3v-4l2-2-2-4-3-1-1-3Z"/><circle cx="12" cy="12" r="3"/>',back:'<path d="m14 5-7 7 7 7M7 12h14"/>',trophy:'<path d="M7 3h10v7a5 5 0 0 1-10 0ZM7 5H3v3a4 4 0 0 0 4 4m10-7h4v3a4 4 0 0 1-4 4M12 15v6M8 21h8"/>'};
+  const icon=n=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[n]||paths.bomb}</svg>`;
+  const timeFormat=n=>`${Math.floor(n/60)}:${Math.floor(n%60).toString().padStart(2,'0')}`;
+  class App {
+    constructor(options={}) {
+      this.host=document.createElement('div');this.host.id='nao-exploda-app';
+      Object.assign(this.host.style,{position:'fixed',inset:'0',zIndex:'10000',width:'100%',height:'100%',overflow:'hidden'});
+      document.body.appendChild(this.host);this.shadow=this.host.attachShadow({mode:'open'});
+      this.shadow.innerHTML=`<style>${root.NaoExplodaCSS}</style><main class="shell" aria-label="Não Exploda!"></main>`;
+      this.el=this.shadow.querySelector('.shell');this.lastFrame=null;this.lastTick=0;this.screen='';this.modal='';this.disposed=false;
+      let storage;try{storage=localStorage;}catch(_){}
+      this.persistence=new C.Persistence(storage);this.locale=new root.NaoExplodaI18n(this.persistence.data.language);this.audio=new root.NaoExplodaAudio(this.persistence.data);
+      this.game=new C.Game({persistence:this.persistence,onEvent:e=>this.event(e),random:options.random||Math.random});
+      this.visibility=()=>{if(document.hidden){this.game.pause();this.audio.suspend();}this.lastFrame=null;};
+      this.blur=()=>{this.game.pause();this.audio.suspend();this.lastFrame=null;};
+      document.addEventListener('visibilitychange',this.visibility);root.addEventListener('blur',this.blur);
+      this.back=e=>{e.preventDefault();if(['playing','resolving'].includes(this.game.state))this.game.pause();else if(this.screen==='settings')this.show('menu');};
+      document.addEventListener('backbutton',this.back,false);
+      this.show('menu');
+    }
+    button(id,label,cls='primary',symbol='') { return `<button class="${cls}" data-action="${id}">${symbol?icon(symbol):''}${label}</button>`; }
+    header(back=false){return `<header class="topbar"><div class="brand">${icon('bomb')}NÃO EXPLODA!</div>${this.button(back?'back':'pause','', 'iconbtn',back?'back':'pause')}</header>`;}
+    recordCard(){return `<div class="record-card">${icon('trophy')}<div><div class="eyebrow">SEU RECORDE</div><div class="record-value">${this.locale.number(Math.floor(this.persistence.data.record),0)}</div></div></div>`;}
+    show(screen) {
+      this.screen=screen;this.modal='';this.el.classList.toggle('reduced',this.persistence.data.reducedMotion);
+      if(screen==='menu'){
+        this.game.state='menu';this.audio.music(false);
+        this.el.innerHTML=`<section class="screen menu"><header class="topbar"><span class="eyebrow">ARCADE • SOBREVIVÊNCIA</span>${this.button('settings','','iconbtn','gear')}</header><div><h1 class="logo">NÃO<span>EXPLODA!</span></h1><p class="tagline">Mãos rápidas. Cabeça fria.</p></div><div class="menu-hero"><canvas aria-label="Bomba com fios coloridos e cronômetro"></canvas><span class="orbit-tag">SÓ MAIS UMA.</span></div>${this.recordCard()}<div class="menu-bottom">${this.button('play','JOGAR','primary','play')}${this.button('help','COMO JOGAR','quiet')}<div class="footer"><i></i> SEM FASES. ATÉ O ÚLTIMO SEGUNDO.</div></div></section>`;
+        this.renderer=new BombRenderer(this.el.querySelector('canvas'));
+      }else if(screen==='game'){
+        this.el.innerHTML=`<section class="screen game">${this.header()}<div class="hud"><div class="stat"><label>PONTOS</label><strong id="score">0</strong></div><div class="stat"><label>RECORDE</label><strong id="record">0</strong></div><div class="stat"><label>COMBO</label><strong id="combo">×1</strong></div></div><div class="instruction" aria-live="polite"><div class="instruction-header"><span id="rule-label">SIGA A INSTRUÇÃO</span><span id="progress"></span></div><div class="instruction-lines"></div></div><div class="stage"><canvas aria-label="Bomba e cronômetro regressivo"></canvas><div class="targets"></div><div class="feedback" role="status"></div></div><div class="help-hint">TOQUE NOS FIOS PARA CORTAR • NOS BOTÕES PARA PRESSIONAR</div><footer class="statusbar"><span><b id="disarmed">0</b> DESARMES</span><span class="time-note" id="time-note"></span><span id="survival">0:00</span></footer></section>`;
+        this.renderer=new BombRenderer(this.el.querySelector('canvas'));this.renderChallenge();
+      }else if(screen==='settings'){
+        const settings=[['sound','Efeitos sonoros','Cortes, acertos, alertas e explosão.'],['music','Som ambiente','Um fundo sonoro discreto durante a partida.'],['vibration','Vibração',typeof navigator.vibrate==='function'?'Feedback ao errar e na explosão.':'Salva a preferência; indisponível neste dispositivo.'],['reducedMotion','Reduzir efeitos','Sem tremor, flash ou partículas.']];
+        this.el.innerHTML=`<section class="screen settings">${this.header(true)}<span class="section-number">AJUSTE DO OPERADOR / 01</span><h1 class="settings-title">Do seu jeito.</h1><p class="settings-sub">Concentre-se no que importa.</p><div class="spacer"></div>${settings.map(([key,title,desc])=>`<div class="setting"><div><div class="setting-title">${title}</div><small>${desc}</small></div><button class="switch" role="switch" aria-label="${title}" aria-checked="${this.persistence.data[key]}" data-setting="${key}"><span class="switch-track"></span></button></div>`).join('')}<div class="setting"><label class="setting-title" for="language">Idioma</label><select id="language" class="secondary" aria-label="Idioma"><option value="pt-BR" ${this.persistence.data.language==='pt-BR'?'selected':''}>Português (BR)</option><option value="en" ${this.persistence.data.language==='en'?'selected':''}>English</option></select></div><p class="settings-note">As letras nos componentes ajudam a identificar as cores: A = azul, V = vermelho, G = verde, M = amarelo e R = roxo.<br><br>Seu recorde e suas preferências ficam salvos neste dispositivo.</p><div class="spacer"></div>${this.button('back','VOLTAR','secondary')}</section>`;
+      }else if(screen==='over'){
+        this.audio.music(false);
+        this.el.innerHTML=`<section class="screen over"><span class="eyebrow">FIM DE PARTIDA</span><h1 class="boom">BOOM!</h1><p class="tagline">${this.game.done?'Boa tentativa. Bora superar?':'Respira. A próxima é sua.'}</p>${this.game.newRecord?'<div class="badge">★ NOVO RECORDE!</div>':''}<div><div class="result-label">SUA PONTUAÇÃO</div><div class="result-score">${this.locale.number(Math.floor(this.game.score),0)}</div></div><div class="result-details"><div><span>DESARMES</span><strong>${this.game.done}</strong></div><div><span>SOBREVIVÊNCIA</span><strong>${timeFormat(this.game.elapsed)}</strong></div><div><span>MAIOR COMBO</span><strong>×${this.game.maxCombo}</strong></div><div><span>ERROS</span><strong>${this.game.errors}</strong></div></div>${this.recordCard()}${this.button('retry','JOGAR NOVAMENTE','primary','play')}${this.button('menu','MENU','secondary')}</section>`;
+      }
+      if(!this.persistence.available)this.el.insertAdjacentHTML('beforeend','<div class="storage-warning">Não foi possível salvar neste dispositivo. O recorde desta sessão pode ser perdido.</div>');
+      this.el.insertAdjacentHTML('beforeend','<div class="landscape-note">Para jogar melhor, use o celular na vertical.</div>');
+      this.bind();this.updateHUD();
+    }
+    bind() {
+      this.locale.localize(this.el);
+      document.documentElement.lang=this.locale.language;
+      const language=this.el.querySelector('#language');
+      if(language)language.onchange=()=>{this.persistence.setLanguage(language.value);this.locale=new root.NaoExplodaI18n(this.persistence.data.language);this.show(this.screen);this.el.querySelector('#language').focus();};
+      this.el.querySelectorAll('[data-action]').forEach(b=>{b.onclick=()=>this.action(b.dataset.action);if(b.classList.contains('iconbtn'))b.setAttribute('aria-label',this.locale.t(({settings:'Configurações',pause:'Pausar partida',back:'Voltar ao menu'})[b.dataset.action]||b.dataset.action));});
+      this.el.querySelectorAll('[data-setting]').forEach(b=>b.onclick=()=>{this.audio.resume();const key=b.dataset.setting;this.persistence.set(key,!this.persistence.data[key]);b.setAttribute('aria-checked',this.persistence.data[key]);this.el.classList.toggle('reduced',this.persistence.data.reducedMotion);if(key==='sound'&&this.persistence.data.sound)this.audio.play('button');});
+    }
+    action(action) {
+      this.audio.resume();
+      if(action==='settings')this.show('settings');
+      if(action==='back'||action==='menu')this.game.menu();
+      if(action==='help'){this.modal='help';this.openHelp(false);}
+      if(action==='play'){if(!this.persistence.data.tutorialSeen)this.openHelp(true);else this.game.start();}
+      if(action==='retry'||action==='begin'){this.persistence.set('tutorialSeen',true);this.game.start();}
+      if(action==='close-help'){this.el.querySelector('.overlay').remove();this.modal='';}
+      if(action==='pause')this.game.pause();
+      if(action==='resume')this.game.resume();
+    }
+    openHelp(startAfter) {
+      if(this.el.querySelector('.overlay'))return;
+      this.modal='help';this.el.insertAdjacentHTML('beforeend',`<div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="Como jogar"><span class="eyebrow">SEU PRIMEIRO DESARME</span><h2>Leia. Toque. Respire.</h2><div class="steps"><div class="help-step"><b>1</b><span>Leia o cartão. <strong>CORTE</strong> significa tocar no fio; <strong>PRESSIONE</strong> significa tocar no botão.</span></div><div class="help-step"><b>2</b><span>Complete a instrução para ganhar pontos e tempo. Sequências devem seguir a ordem mostrada.</span></div><div class="help-step"><b>3</b><span>Um erro tira 4–5 segundos e quebra o combo. Quando o tempo zera… BOOM!</span></div></div><p>O ritmo aumenta aos poucos. As letras nos fios também identificam suas cores.</p>${this.button(startAfter?'begin':'close-help',startAfter?'ENTENDI. VAMOS!':'ENTENDI')}</section></div>`);this.bind();this.el.querySelector('.dialog button').focus();
+    }
+    renderChallenge() {
+      if(this.screen!=='game'||!this.game.challenge)return;
+      if(this.persistence.data.reducedMotion)this.el.querySelector('.feedback').classList.remove('show');
+      const ch=this.game.challenge;
+      this.el.querySelector('.instruction').classList.toggle('sequence',ch.steps.length>2&&ch.rule==='sequence');
+      this.el.querySelector('#rule-label').textContent=this.locale.t(({single:'SIGA A INSTRUÇÃO',sequence:'NA ORDEM CERTA',exclude:'ATENÇÃO À EXCEÇÃO',match:'OBSERVE A LUZ CENTRAL',condition:'OBSERVE A LUZ CENTRAL'})[ch.rule]);
+      this.el.querySelector('.instruction-lines').innerHTML=this.locale.lines(ch).map((s,i)=>`<div class="instruction-line" data-line="${i}">${ch.rule==='sequence'?`<span class="num">${i+1}</span>`:''}<span>${s}</span></div>`).join('');
+      this.el.querySelector('.targets').innerHTML=componentRects(ch).map(r=>`<button class="component" data-id="${r.id}" aria-label="${this.locale.label(r)}" style="left:${r.x/3.6}%;top:${r.y/3.9}%;width:${r.w/3.6}%;height:${r.h/3.9}%"></button>`).join('');
+      this.el.querySelectorAll('.component').forEach(b=>{
+        b.onpointerdown=e=>{if(!e.isPrimary||e.button!==0)return;e.preventDefault();this.game.input(b.dataset.id);};
+        b.onclick=e=>{if(e.detail===0)this.game.input(b.dataset.id);};
+      });this.updateHUD();
+    }
+    updateHUD() {
+      if(this.screen!=='game')return;
+      const g=this.game;
+      for(const [id,value] of Object.entries({score:this.locale.number(Math.floor(g.score),0),record:this.locale.number(Math.floor(this.persistence.data.record),0),combo:'×'+g.combo,disarmed:g.done,survival:timeFormat(g.elapsed),progress:`${g.step||0} / ${g.challenge?g.challenge.steps.length:1}`}))this.el.querySelector('#'+id).textContent=value;
+      this.el.querySelector('#time-note').textContent=g.time<6?this.locale.t('TEMPO CRÍTICO'):`${this.locale.t('TEMPO')} ${this.locale.number(g.time,1)}s`;
+      this.el.classList.toggle('danger',g.time<6);
+      this.el.querySelectorAll('.component').forEach(b=>{b.disabled=g.state!=='playing'||g.cut.has(b.dataset.id);});
+      this.el.querySelectorAll('[data-line]').forEach(b=>{const i=Number(b.dataset.line);b.classList.toggle('completed',g.challenge.rule==='sequence'&&i<g.step);b.classList.toggle('active',g.challenge.rule==='sequence'&&i===g.step);});
+    }
+    feedback(text,bad=false) {
+      const el=this.el.querySelector('.feedback');if(!el)return;el.textContent=text;el.classList.remove('show','bad');void el.offsetWidth;el.classList.toggle('bad',bad);el.classList.add('show');
+    }
+    event(e) {
+      if(e.type==='start'){this.lastTick=0;this.show('game');this.audio.music(true);}
+      if(e.type==='challenge')this.renderChallenge();
+      if(e.type==='action'){this.audio.play(e.id.startsWith('w-')?'wire':'button');}
+      if(e.type==='success'){this.feedback(`+${e.points}   +${this.locale.number(e.bonus,1)}s`);this.audio.play(e.combo>1&&this.game.streak%5===0?'combo':'success');}
+      if(e.type==='error'){this.feedback(`−${this.locale.number(e.penalty,1)}s · ${this.locale.t('CUIDADO!')}`,true);this.audio.play('error');this.vibrate([45]);}
+      if(e.type==='explode'){this.renderer.burst();this.audio.play('explode');this.audio.music(false);this.vibrate([100,60,160]);if(!this.persistence.data.reducedMotion)this.el.animate([{filter:'brightness(1)'},{filter:'brightness(2.2)',offset:.12},{filter:'brightness(1)'}],{duration:220});}
+      if(e.type==='over'){this.show('over');if(this.game.newRecord)this.audio.play('record');}
+      if(e.type==='pause'){
+        this.audio.suspend();this.el.insertAdjacentHTML('beforeend',`<div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="Partida pausada"><span class="eyebrow">CRONÔMETRO CONGELADO</span><h2>Uma pausa.</h2><p>Sua partida continua daqui quando você estiver pronto.</p>${this.button('resume','CONTINUAR','primary','play')}${this.button('menu','ENCERRAR E IR AO MENU','secondary')}</section></div>`);this.bind();this.el.querySelector('.dialog button').focus();
+      }
+      if(e.type==='resume'){const overlay=this.el.querySelector('.overlay');if(overlay)overlay.remove();this.lastFrame=null;this.audio.resume();this.audio.music(true);}
+      if(e.type==='menu')this.show('menu');
+      this.updateHUD();
+    }
+    vibrate(pattern){if(this.persistence.data.vibration&&typeof navigator.vibrate==='function'){try{navigator.vibrate(pattern);}catch(_){}}}
+    frame(now) {
+      if(this.disposed)return;
+      const dt=this.lastFrame===null?0:Math.max(0,(now-this.lastFrame)/1000);this.lastFrame=now;
+      if(document.hidden)return;
+      this.game.tick(dt);this.updateHUD();
+      if((this.screen==='game'||this.screen==='menu')&&this.renderer)this.renderer.draw(this.game,now/1000,this.persistence.data,this.screen==='menu');
+      if(['playing','resolving'].includes(this.game.state)){
+        const interval=this.game.time<6?.32:1;if(this.game.elapsed-this.lastTick>=interval){this.lastTick=this.game.elapsed;this.audio.play(this.game.time<6?'danger':'tick');}
+      }
+    }
+    destroy(){this.disposed=true;this.audio.destroy();document.removeEventListener('visibilitychange',this.visibility);root.removeEventListener('blur',this.blur);document.removeEventListener('backbutton',this.back);this.host.remove();}
+  }
+  root.NaoExplodaApp=App;
+})(globalThis);
+
+globalThis.naoExploda = new NaoExplodaApp();
+function frame(t){naoExploda.frame(t);requestAnimationFrame(frame);}requestAnimationFrame(frame);
+</script><script src="demo-gate.js"></script></body></html>
